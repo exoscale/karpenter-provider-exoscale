@@ -22,9 +22,11 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/pprof"
+	"os"
 	"runtime"
 	"runtime/debug"
 	"sync"
+	"time"
 
 	"github.com/awslabs/operatorpkg/controller"
 	opmetrics "github.com/awslabs/operatorpkg/metrics"
@@ -35,13 +37,18 @@ import (
 	"github.com/samber/lo"
 	coordinationv1 "k8s.io/api/coordination/v1"
 	corev1 "k8s.io/api/core/v1"
+	resourcev1 "k8s.io/api/resource/v1"
 	storagev1 "k8s.io/api/storage/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	"k8s.io/apimachinery/pkg/fields"
+	"k8s.io/apimachinery/pkg/version"
+	"k8s.io/client-go/discovery"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/kubernetes/scheme"
 	"k8s.io/client-go/rest"
 	"k8s.io/client-go/tools/leaderelection/resourcelock"
+	clientmetrics "k8s.io/client-go/tools/metrics"
 	"k8s.io/klog/v2"
 	"k8s.io/utils/clock"
 	ctrl "sigs.k8s.io/controller-runtime"
@@ -64,6 +71,7 @@ import (
 	"sigs.k8s.io/karpenter/pkg/operator/options"
 	"sigs.k8s.io/karpenter/pkg/state/prediction"
 	"sigs.k8s.io/karpenter/pkg/utils/env"
+	"sigs.k8s.io/karpenter/pkg/utils/resources"
 )
 
 var AppName = "karpenter"
@@ -90,12 +98,36 @@ var (
 	)
 )
 
+// client-go request dimensions. These match the dimensions operatorpkg's
+// LatencyAdapter emits, derived from the request's URL template.
+var (
+	clientVerb        = opmetrics.Label{Name: "verb", Help: "The action of the Kubernetes API request, e.g. `GET`, `LIST`, `CREATE`, `UPDATE`."}
+	clientGroup       = opmetrics.Label{Name: "group", Help: "The API group of the request's target resource."}
+	clientVersion     = opmetrics.Label{Name: "version", Help: "The API version of the request's target resource."}
+	clientKind        = opmetrics.Label{Name: "kind", Help: "The kind of the request's target resource."}
+	clientSubresource = opmetrics.Label{Name: "subresource", Help: "The subresource of the request, if any."}
+)
+
+var (
+	ClientRateLimiterDuration = opmetrics.NewPrometheusHistogram(
+		crmetrics.Registry,
+		prometheus.HistogramOpts{
+			Name:    "client_go_rate_limiter_duration_seconds",
+			Help:    "Time spent waiting on the client-side rate limiter before sending a Kubernetes API request. Broken down by verb, group, version, kind, and subresource.",
+			Buckets: []float64{0.005, 0.025, 0.1, 0.25, 0.5, 1.0, 2.0, 4.0, 8.0, 15.0, 30.0, 60.0},
+		},
+		[]opmetrics.Label{clientVerb, clientGroup, clientVersion, clientKind, clientSubresource},
+		opmetrics.Alpha,
+	)
+)
+
 // Version is the karpenter app version injected during compilation
 // when using the Makefile
 var Version = "unspecified"
 
 func init() {
 	opmetrics.RegisterClientMetrics(crmetrics.Registry)
+	clientmetrics.RateLimiterLatency = &opmetrics.LatencyAdapter{Metric: ClientRateLimiterDuration}
 
 	BuildInfo.Set(1, map[string]string{
 		"version":   Version,
@@ -134,12 +166,35 @@ func WithLeaderElectionConfig(config *rest.Config) option.Function[Options] {
 	}
 }
 
+// ConfigurePodOverheadAccounting sets the process-wide pod overhead accounting mode the resource helpers use from the
+// PodOverheadDoubleCounting feature gate in ctx and the cluster's Kubernetes version, which may be nil when the gate is
+// disabled. TEMPORARY: see pkg/utils/resources/overhead_compat.go (kubernetes/kubernetes#143257).
+func ConfigurePodOverheadAccounting(ctx context.Context, serverVersion *version.Info) {
+	enabled := options.FromContext(ctx).FeatureGates.PodOverheadDoubleCounting
+	mode, err := resources.PodOverheadAccountingFor(enabled, serverVersion)
+	resources.SetPodOverheadAccounting(mode)
+	if !enabled {
+		return
+	}
+	v := lo.FromPtr(serverVersion)
+	logger := log.FromContext(ctx).WithValues("feature-gate", options.PodOverheadDoubleCountingFeatureGate.Name,
+		"kubernetes-version", v.GitVersion, "major", v.Major, "minor", v.Minor, "mode", mode.String())
+	switch {
+	case err != nil:
+		logger.Error(err, "failed to detect the Kubernetes version, counting pod overhead once")
+	case mode == resources.PodOverheadAccountingStandard:
+		logger.Info("feature gate has no effect on this Kubernetes version, counting pod overhead once")
+	default:
+		logger.Info("counting pod overhead the way affected kube-scheduler and kubelet versions do (kubernetes/kubernetes#143257), restart Karpenter after a control plane minor version upgrade")
+	}
+}
+
 // NewOperator instantiates a controller manager or panics
 func NewOperator(o ...option.Function[Options]) (context.Context, *Operator) {
 	opts := option.Resolve(o...)
 
-	// Root Context
-	ctx := context.Background()
+	// Root Context, canceled on SIGTERM/SIGINT so the manager stops and releases the leader lease
+	ctx := ctrl.SetupSignalHandler()
 
 	// Options
 	ctx = injection.WithOptionsOrDie(ctx, options.Injectables...)
@@ -179,9 +234,26 @@ func NewOperator(o ...option.Function[Options]) (context.Context, *Operator) {
 
 	log.FromContext(ctx).WithValues("version", Version).V(1).Info("discovered karpenter version")
 
+	if err := validateDRASupport(ctx, kubernetesInterface.Discovery()); err != nil {
+		log.FromContext(ctx).Error(err, "unsupported configuration")
+		os.Exit(1)
+	}
+
 	if cfg := options.FromContext(ctx).SchedulerConfig; cfg != nil && cfg.PodTopologySpread != nil && len(cfg.PodTopologySpread.DefaultConstraints) != 0 {
 		log.FromContext(ctx).WithValues("default-topology-spread-constraints", cfg.PodTopologySpread.DefaultConstraints).Info("scheduler-config is set: applying these default topology spread constraints during scheduling to pods that declare none of their own")
 	}
+
+	// TEMPORARY: kubernetes/kubernetes#143257, see pkg/utils/resources/overhead_compat.go
+	var serverVersion *version.Info
+	if options.FromContext(ctx).FeatureGates.PodOverheadDoubleCounting {
+		v, err := kubernetesInterface.Discovery().ServerVersion()
+		if err != nil {
+			log.FromContext(ctx).Error(err, "failed to get the Kubernetes version required by the PodOverheadDoubleCounting feature gate")
+			os.Exit(1)
+		}
+		serverVersion = v
+	}
+	ConfigurePodOverheadAccounting(ctx, serverVersion)
 
 	// Manager
 	mgrOpts := ctrl.Options{
@@ -191,6 +263,7 @@ func NewOperator(o ...option.Function[Options]) (context.Context, *Operator) {
 		LeaderElectionNamespace:       options.FromContext(ctx).LeaderElectionNamespace,
 		LeaderElectionResourceLock:    resourcelock.LeasesResourceLock,
 		LeaderElectionReleaseOnCancel: true,
+		GracefulShutdownTimeout:       new(15 * time.Second), // under the default 30s pod grace period, so the lease is released even if a runnable is slow to stop
 		LeaderElectionConfig:          leaderConfig,
 		LeaderElectionLabels:          opts.LeaderElectionLabels,
 		Metrics: server.Options{
@@ -206,6 +279,11 @@ func NewOperator(o ...option.Function[Options]) (context.Context, *Operator) {
 			ByObject: map[client.Object]cache.ByObject{
 				&coordinationv1.Lease{}: {
 					Field: fields.SelectorFromSet(fields.Set{"metadata.namespace": "kube-node-lease"}),
+				},
+				// Services are only read for their spec.selector (to deduce default topology spread selectors), so
+				// drop managedFields before they're stored. This is roughly a quarter to a third of each cached Service.
+				&corev1.Service{}: {
+					Transform: cache.TransformStripManagedFields(),
 				},
 			},
 		},
@@ -257,7 +335,7 @@ func NewOperator(o ...option.Function[Options]) (context.Context, *Operator) {
 	lo.Must0(mgr.AddHealthzCheck("healthz", healthz.Ping))
 	lo.Must0(mgr.AddReadyzCheck("readyz", healthz.Ping))
 	instanceTypeStore := nodeoverlay.NewInstanceTypeStore()
-	predictionStore := prediction.NewStore()
+	predictionStore := prediction.NewStore(mgr.GetClient())
 
 	return ctx, &Operator{
 		Manager:             mgr,
@@ -267,6 +345,21 @@ func NewOperator(o ...option.Function[Options]) (context.Context, *Operator) {
 		InstanceTypeStore:   instanceTypeStore,
 		PredictionStore:     predictionStore,
 	}
+}
+
+// validateDRASupport returns an error when DRA is enabled but the API server doesn't serve resource.k8s.io/v1.
+func validateDRASupport(ctx context.Context, dc discovery.DiscoveryInterface) error {
+	if options.FromContext(ctx).IgnoreDRARequests {
+		return nil
+	}
+	gv := resourcev1.SchemeGroupVersion.String()
+	if _, err := dc.ServerResourcesForGroupVersion(gv); err != nil {
+		if apierrors.IsNotFound(err) {
+			return fmt.Errorf("--ignore-dra-requests=false (IGNORE_DRA_REQUESTS) requires the %s API, which is served by Kubernetes 1.34+, upgrade the cluster or set it to true", gv)
+		}
+		return fmt.Errorf("checking for the %s API required by --ignore-dra-requests=false (IGNORE_DRA_REQUESTS), %w", gv, err)
+	}
+	return nil
 }
 
 func (o *Operator) WithControllers(ctx context.Context, controllers ...controller.Controller) *Operator {

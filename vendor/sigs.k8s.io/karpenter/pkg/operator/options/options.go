@@ -70,6 +70,10 @@ type FeatureGates struct {
 	TerminateFirstDrift       bool
 	TerminateFirstRepair      bool
 	PodDeletionCostManagement bool
+	PredictionEnabled         bool
+	NodePoolDriftBackoff      bool
+	InPlaceDrift              bool
+	PodOverheadDoubleCounting bool
 }
 
 // FeatureGate is the source-of-truth description of a feature gate. Declaring gates as FeatureGates keeps each gate's
@@ -148,6 +152,44 @@ var (
 		Help: "Karpenter sets controller.kubernetes.io/pod-deletion-cost on pods so ReplicaSet scale-down prefers " +
 			"nodes it plans to consolidate, and stops reading that annotation as a disruption cost.",
 	}
+	PredictionEnabledFeatureGate = FeatureGate{
+		Name:    "PredictionEnabled",
+		Default: false,
+		Stage:   docs.Alpha,
+		Help: "Karpenter sizes nodes during provisioning and disruption using the post-recreation resource requests " +
+			"predicted by a registered prediction source, and waits for that source to hydrate before scheduling. " +
+			"Requires a registered prediction source.",
+	}
+	NodePoolDriftBackoffFeatureGate = FeatureGate{
+		Name:    "NodePoolDriftBackoff",
+		Default: false,
+		Stage:   docs.Alpha,
+		Help: "Karpenter backs off drift disruption for a NodePool after its drift replacements fail, so a NodePool " +
+			"that can't launch replacements doesn't keep cycling drifted nodes.",
+	}
+	InPlaceDriftFeatureGate = FeatureGate{
+		Name:    "InPlaceDrift",
+		Default: false,
+		Stage:   docs.Alpha,
+		Help: "Karpenter asks the cloud provider at commit time whether drift can be resolved in place, and reboots " +
+			"the node instead of replacing it when the provider says so. Has no effect unless the cloud provider " +
+			"resolves drift in place.",
+	}
+	// PodOverheadDoubleCountingFeatureGate is TEMPORARY: see pkg/utils/resources/overhead_compat.go.
+	PodOverheadDoubleCountingFeatureGate = FeatureGate{
+		Name:    "PodOverheadDoubleCounting",
+		Default: false,
+		Stage:   docs.Alpha,
+		Help: "TEMPORARY workaround for kubernetes/kubernetes#143257. Karpenter counts RuntimeClass pod overhead " +
+			"the way affected kube-scheduler and kubelet versions do, based on the cluster's Kubernetes version: on " +
+			"1.36, overhead for pod-level cpu, memory and hugepages requests is counted twice; on 1.37, all overhead " +
+			"is counted twice; on other versions, the gate has no effect. Only enable it on 1.36/1.37 releases " +
+			"without kubernetes/kubernetes#144295: it also adds the duplicated overhead to node pod requests " +
+			"(consolidation, metrics) and overprovisions nodes on releases that include the fix. The version is read from the " +
+			"API server once at startup, so restart Karpenter after a control plane minor version upgrade; nodes " +
+			"running an older kubelet than the API server are counted with the API server's rule. This gate is a " +
+			"short-term workaround and will be removed in an upcoming Karpenter release.",
+	}
 )
 
 // KarpenterFeatureGates are the feature gates Karpenter supports, in the order --feature-gates lists them.
@@ -161,6 +203,10 @@ var KarpenterFeatureGates = []FeatureGate{
 	TerminateFirstDriftFeatureGate,
 	TerminateFirstRepairFeatureGate,
 	PodDeletionCostManagementFeatureGate,
+	PredictionEnabledFeatureGate,
+	NodePoolDriftBackoffFeatureGate,
+	InPlaceDriftFeatureGate,
+	PodOverheadDoubleCountingFeatureGate,
 }
 
 // Options contains all CLI flags / env vars for karpenter-core. It adheres to the options.Injectable interface.
@@ -287,6 +333,10 @@ func DefaultFeatureGates() FeatureGates {
 		TerminateFirstDrift:       TerminateFirstDriftFeatureGate.Default,
 		TerminateFirstRepair:      TerminateFirstRepairFeatureGate.Default,
 		PodDeletionCostManagement: PodDeletionCostManagementFeatureGate.Default,
+		PredictionEnabled:         PredictionEnabledFeatureGate.Default,
+		NodePoolDriftBackoff:      NodePoolDriftBackoffFeatureGate.Default,
+		InPlaceDrift:              InPlaceDriftFeatureGate.Default,
+		PodOverheadDoubleCounting: PodOverheadDoubleCountingFeatureGate.Default,
 	}
 }
 
@@ -299,32 +349,24 @@ func ParseFeatureGates(gateStr string) (FeatureGates, error) {
 	if err := cliflag.NewMapStringBool(&gateMap).Set(gateStr); err != nil {
 		return gates, err
 	}
-	if val, ok := gateMap[NodeRepairFeatureGate.Name]; ok {
-		gates.NodeRepair = val
-	}
-	if val, ok := gateMap[SpotToSpotConsolidationFeatureGate.Name]; ok {
-		gates.SpotToSpotConsolidation = val
-	}
-	if val, ok := gateMap[ReservedCapacityFeatureGate.Name]; ok {
-		gates.ReservedCapacity = val
-	}
-	if val, ok := gateMap[NodeOverlayFeatureGate.Name]; ok {
-		gates.NodeOverlay = val
-	}
-	if val, ok := gateMap[StaticCapacityFeatureGate.Name]; ok {
-		gates.StaticCapacity = val
-	}
-	if val, ok := gateMap[CapacityBufferFeatureGate.Name]; ok {
-		gates.CapacityBuffer = val
-	}
-	if val, ok := gateMap[TerminateFirstDriftFeatureGate.Name]; ok {
-		gates.TerminateFirstDrift = val
-	}
-	if val, ok := gateMap[TerminateFirstRepairFeatureGate.Name]; ok {
-		gates.TerminateFirstRepair = val
-	}
-	if val, ok := gateMap[PodDeletionCostManagementFeatureGate.Name]; ok {
-		gates.PodDeletionCostManagement = val
+	for name, gate := range map[string]*bool{
+		NodeRepairFeatureGate.Name:                &gates.NodeRepair,
+		SpotToSpotConsolidationFeatureGate.Name:   &gates.SpotToSpotConsolidation,
+		ReservedCapacityFeatureGate.Name:          &gates.ReservedCapacity,
+		NodeOverlayFeatureGate.Name:               &gates.NodeOverlay,
+		StaticCapacityFeatureGate.Name:            &gates.StaticCapacity,
+		CapacityBufferFeatureGate.Name:            &gates.CapacityBuffer,
+		TerminateFirstDriftFeatureGate.Name:       &gates.TerminateFirstDrift,
+		TerminateFirstRepairFeatureGate.Name:      &gates.TerminateFirstRepair,
+		PodDeletionCostManagementFeatureGate.Name: &gates.PodDeletionCostManagement,
+		PredictionEnabledFeatureGate.Name:         &gates.PredictionEnabled,
+		NodePoolDriftBackoffFeatureGate.Name:      &gates.NodePoolDriftBackoff,
+		InPlaceDriftFeatureGate.Name:              &gates.InPlaceDrift,
+		PodOverheadDoubleCountingFeatureGate.Name: &gates.PodOverheadDoubleCounting,
+	} {
+		if val, ok := gateMap[name]; ok {
+			*gate = val
+		}
 	}
 
 	return gates, nil

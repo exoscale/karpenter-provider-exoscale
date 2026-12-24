@@ -20,6 +20,7 @@ package events
 const (
 	// disruption
 	DisruptionBlocked          = "DisruptionBlocked"
+	DisruptionBackoff          = "DisruptionBackoff"
 	DisruptionLaunching        = "DisruptionLaunching"
 	DisruptionTerminating      = "DisruptionTerminating"
 	DisruptionWaitingReadiness = "DisruptionWaitingReadiness"
@@ -39,6 +40,7 @@ const (
 	// nodeclaim/reboot
 	RebootObserved = "RebootObserved"
 	RebootFailed   = "RebootFailed"
+	PodsNotDeleted = "PodsNotDeleted"
 
 	// node/termination/terminator
 	Disrupted                      = "Disrupted"
@@ -51,7 +53,12 @@ const (
 	FailedConsistencyCheck = "FailedConsistencyCheck"
 
 	// nodeclaim/lifecycle
-	InsufficientCapacityError = "InsufficientCapacityError"
-	UnregisteredTaintMissing  = "UnregisteredTaintMissing"
-	NodeClassNotReady         = "NodeClassNotReady"
+	InsufficientCapacityError      = "InsufficientCapacityError"
+	UnregisteredTaintMissing       = "UnregisteredTaintMissing"
+	RebootDepartingPodsTerminating = "RebootDepartingPodsTerminating"
+	NodeClassNotReady              = "NodeClassNotReady"
+
+	// state/informer/vpa
+	PredictionTargetUnsupported = "PredictionTargetUnsupported"
+	PredictionStored            = "PredictionStored"
 )

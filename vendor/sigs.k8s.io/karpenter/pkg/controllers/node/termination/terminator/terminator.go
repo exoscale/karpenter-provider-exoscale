@@ -29,6 +29,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/log"
 
 	"sigs.k8s.io/karpenter/pkg/events"
+	"sigs.k8s.io/karpenter/pkg/scheduling"
 	nodeutils "sigs.k8s.io/karpenter/pkg/utils/node"
 	podutil "sigs.k8s.io/karpenter/pkg/utils/pod"
 )
@@ -89,63 +90,79 @@ func (t *Terminator) Taint(ctx context.Context, node *corev1.Node, taint corev1.
 	return nil
 }
 
+// Abandon stops the eviction queue from evicting or deleting pods a drain has given up on.
+func (t *Terminator) Abandon(pods ...*corev1.Pod) {
+	t.evictionQueue.Remove(pods...)
+}
+
+// DrainOption customizes a drain.
+type DrainOption func(*drainOptions)
+
+type drainOptions struct {
+	fence *corev1.Taint
+}
+
+// Fence drains around the given taint instead of karpenter.sh/disrupted. A drain leaves the pods that tolerate its
+// fence, since their replacements could bind straight back to the node, and drains every other pod, DaemonSets
+// included.
+func Fence(taint corev1.Taint) DrainOption {
+	return func(o *drainOptions) { o.fence = &taint }
+}
+
 // Drain evicts pods from the node and returns true when all pods are evicted
 // https://kubernetes.io/docs/concepts/cluster-administration/node-shutdown/
-// DrainMode says what a drain does with pods still on the node at its deadline.
-type DrainMode int
-
-const (
-	// ForceDelete deletes pods whose grace period would extend past the deadline, bypassing PDBs and do-not-disrupt.
-	ForceDelete DrainMode = iota
-	// Timeout only evicts, and leaves pods still on the node once the deadline passes.
-	Timeout
-)
-
-func (t *Terminator) Drain(ctx context.Context, node *corev1.Node, nodeGracePeriodExpirationTime *time.Time, mode DrainMode) error {
-	timeout := mode == Timeout && nodeGracePeriodExpirationTime != nil
+func (t *Terminator) Drain(ctx context.Context, node *corev1.Node, nodeGracePeriodExpirationTime *time.Time, opts ...DrainOption) error {
+	o := &drainOptions{}
+	for _, opt := range opts {
+		opt(o)
+	}
 	pods, err := nodeutils.GetPods(ctx, t.kubeClient, node.Name)
 	if err != nil {
 		return fmt.Errorf("listing pods on node, %w", err)
 	}
-	waiting := lo.Filter(pods, func(p *corev1.Pod, _ int) bool { return podutil.IsWaitingEviction(p, t.clock) })
+	waiting := lo.Filter(pods, func(p *corev1.Pod, _ int) bool {
+		if o.fence != nil {
+			return !podutil.IsTerminal(p) && !podutil.IsStuckTerminating(p, t.clock) && !podutil.IsOwnedByNode(p) &&
+				scheduling.Taints([]corev1.Taint{*o.fence}).ToleratesPod(p) != nil
+		}
+		return podutil.IsWaitingEviction(p, t.clock)
+	})
+	drainErr := NewNodeDrainError(fmt.Errorf("%d pods are waiting to be evicted", len(waiting)))
+	drainErr.Undeleted = lo.Reject(waiting, func(p *corev1.Pod, _ int) bool { return podutil.IsTerminating(p) })
 
 	// Split waiting pods into two disjoint sets:
-	//   - deleteEligible: past the force-delete threshold. Enqueue across ALL tiers
+	//   - deleteEligible: past the delete-by-deadline threshold. Enqueue across ALL tiers
 	//     immediately — at the hard deadline we must not gate deletion behind
 	//     graceful eviction of an earlier tier (a PDB on a noncritical pod would
 	//     otherwise hold up a past-deadline critical pod).
 	//   - gracefulCandidates: candidates for the PDB-respecting eviction API.
 	//     Tier-gated so noncritical/non-daemon pods drain before critical/daemon
 	//     ones (k8s graceful shutdown ordering).
-	// The queue re-evaluates needsForceDelete on every reconcile, so a graceful
-	// candidate whose deadline crosses while it's enqueued upgrades to force-delete
+	// The queue re-evaluates needsDeleteByDeadline on every reconcile, so a graceful
+	// candidate whose deadline crosses while it's enqueued upgrades to a delete by the deadline
 	// naturally.
 	var deleteEligible, gracefulCandidates []*corev1.Pod
 	for _, p := range waiting {
-		if mode == ForceDelete && needsForceDelete(p, nodeGracePeriodExpirationTime, t.clock) {
+		if needsDeleteByDeadline(p, nodeGracePeriodExpirationTime, t.clock) {
 			deleteEligible = append(deleteEligible, p)
 		} else {
 			gracefulCandidates = append(gracefulCandidates, p)
 		}
 	}
 	if len(deleteEligible) > 0 {
-		t.evictionQueue.Add(nodeGracePeriodExpirationTime, deleteEligible...)
+		t.evictionQueue.add(queueItem{deadline: nodeGracePeriodExpirationTime, fenced: o.fence != nil}, deleteEligible...)
 	}
 	podGroups := t.groupPodsByPriority(gracefulCandidates)
 	for _, group := range podGroups {
 		if len(group) > 0 {
-			if timeout {
-				t.evictionQueue.AddWithTimeout(*nodeGracePeriodExpirationTime, group...)
-			} else {
-				t.evictionQueue.Add(nodeGracePeriodExpirationTime, group...)
-			}
-			return NewNodeDrainError(fmt.Errorf("%d pods are waiting to be evicted", len(waiting)))
+			t.evictionQueue.add(queueItem{deadline: nodeGracePeriodExpirationTime, fenced: o.fence != nil}, group...)
+			return drainErr
 		}
 	}
 	// No graceful candidates remain, but we may still be waiting on the
 	// delete-eligible batch to finish being removed.
 	if len(deleteEligible) > 0 {
-		return NewNodeDrainError(fmt.Errorf("%d pods are waiting to be evicted", len(waiting)))
+		return drainErr
 	}
 	return nil
 }

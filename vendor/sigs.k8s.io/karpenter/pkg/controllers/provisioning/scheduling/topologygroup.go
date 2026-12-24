@@ -103,14 +103,7 @@ func NewTopologyGroup(
 		selector = labels.Nothing()
 	}
 
-	domains := map[string]int32{}
-	emptyDomains := sets.New[string]()
-	domainGroup.ForEachDomain(pod, nodeFilter.TaintPolicy, func(domain string) {
-		domains[domain] = 0
-		emptyDomains.Insert(domain)
-	})
-
-	return &TopologyGroup{
+	tg := &TopologyGroup{
 		Type:         topologyType,
 		Key:          topologyKey,
 		namespaces:   namespaces,
@@ -118,11 +111,20 @@ func NewTopologyGroup(
 		rawSelector:  labelSelector,
 		nodeFilter:   nodeFilter,
 		maxSkew:      maxSkew,
-		domains:      domains,
-		emptyDomains: emptyDomains,
+		domains:      map[string]int32{},
+		emptyDomains: sets.New[string](),
 		owners:       map[types.UID]struct{}{},
 		minDomains:   minDomains,
 	}
+	tg.addDomains(pod, domainGroup)
+	return tg
+}
+
+func (t *TopologyGroup) addDomains(pod *corev1.Pod, domainGroup TopologyDomainGroup) {
+	domainGroup.ForEachDomain(pod, t.nodeFilter, func(domain string) {
+		t.domains[domain] = 0
+		t.emptyDomains.Insert(domain)
+	})
 }
 
 func (t *TopologyGroup) Get(pod *corev1.Pod, podDomains, nodeDomains *scheduling.Requirement) (*scheduling.Requirement, sets.Set[string]) {
@@ -192,13 +194,17 @@ func (t *TopologyGroup) Hash() uint64 {
 		Namespaces   sets.Set[string]
 		MaxSkew      int32
 		NodeFilter   TopologyNodeFilter
+		Requirements [][]string
 		SelectorHash uint64
 	}{
-		TopologyKey:  t.Key,
-		Type:         t.Type,
-		Namespaces:   t.namespaces,
-		MaxSkew:      t.maxSkew,
-		NodeFilter:   t.nodeFilter,
+		TopologyKey: t.Key,
+		Type:        t.Type,
+		Namespaces:  t.namespaces,
+		MaxSkew:     t.maxSkew,
+		NodeFilter:  t.nodeFilter,
+		Requirements: lo.Map(t.nodeFilter.Requirements, func(r scheduling.Requirements, _ int) []string {
+			return lo.Map(lo.Values(r), func(req *scheduling.Requirement, _ int) string { return req.String() })
+		}),
 		SelectorHash: hashSelector(t.rawSelector),
 	}, hashstructure.FormatV2, &hashstructure.HashOptions{SlicesAsSets: true}))
 }
@@ -225,7 +231,6 @@ func hashSelector(selector *metav1.LabelSelector) uint64 {
 // along with the number of valid domains that satisfied the maxSkew constraint.
 // If there are multiple eligible domains, we return any random domain that satisfies the `maxSkew` configuration.
 // If there are no eligible domains, we return a `DoesNotExist` requirement, implying that we could not satisfy the topologySpread requirement.
-// nolint:gocyclo
 func (t *TopologyGroup) nextDomainTopologySpread(pod *corev1.Pod, podDomains, nodeDomains *scheduling.Requirement) (*scheduling.Requirement, sets.Set[string]) {
 	// min count is calculated across all domains
 	min := t.domainMinCount(podDomains)
@@ -290,8 +295,8 @@ func (t *TopologyGroup) nextDomainTopologySpread(pod *corev1.Pod, podDomains, no
 			}
 		}
 	}
-	if minDomain == "" {
-		// avoids an error message about 'zone in [""]', preferring 'zone in []'
+	// An empty string is a valid domain value, so minDomain cannot indicate whether a domain was selected
+	if validDomains.Len() == 0 {
 		return scheduling.NewRequirement(t.Key, corev1.NodeSelectorOpDoesNotExist), validDomains
 	}
 	return scheduling.NewRequirement(t.Key, corev1.NodeSelectorOpIn, minDomain), validDomains
@@ -320,7 +325,6 @@ func (t *TopologyGroup) domainMinCount(domains *scheduling.Requirement) int32 {
 	return min
 }
 
-// nolint:gocyclo
 func (t *TopologyGroup) nextDomainAffinity(pod *corev1.Pod, podDomains *scheduling.Requirement, nodeDomains *scheduling.Requirement) *scheduling.Requirement {
 	options := scheduling.NewRequirement(t.Key, corev1.NodeSelectorOpDoesNotExist)
 
@@ -400,7 +404,6 @@ func (t *TopologyGroup) anyCompatiblePodDomain(podDomains *scheduling.Requiremen
 	return false
 }
 
-// nolint:gocyclo
 func (t *TopologyGroup) nextDomainAntiAffinity(podDomains, nodeDomains *scheduling.Requirement) *scheduling.Requirement {
 	options := scheduling.NewRequirement(t.Key, corev1.NodeSelectorOpDoesNotExist)
 	// pods with anti-affinity must schedule to a domain where there are currently none of those pods (an empty
