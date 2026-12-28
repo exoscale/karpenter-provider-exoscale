@@ -63,15 +63,17 @@ type RepairPolicyMatcher struct {
 
 // RepairResult merges all eligible policies for one Node. Condition, ConditionStatus, Reason, ReasonRegex, Fallback,
 // and SelectedEligibleAt identify the deterministic source of the selected Action, while TerminationGracePeriod is
-// the shortest bound and TerminationGracePeriodCondition identifies the condition that supplied it.
+// the shortest bound and TerminationGracePeriodCondition identifies the condition that supplied it. FirstEligibleAt is
+// when the earliest of the eligible policies became eligible, or zero if none is eligible.
 type RepairResult struct {
-	Action                           cloudprovider.RepairAction
+	Action                           cloudprovider.DisruptionAction
 	Condition                        corev1.NodeConditionType
 	ConditionStatus                  corev1.ConditionStatus
 	Reason                           string
 	ReasonRegex                      string
 	Fallback                         bool
 	SelectedEligibleAt               time.Time
+	FirstEligibleAt                  time.Time
 	TerminationGracePeriod           *time.Duration
 	TerminationGracePeriodCondition  corev1.NodeConditionType
 	selectedPriority                 int
@@ -112,7 +114,7 @@ func NewRepairPolicyMatcher(ctx context.Context, cloudProvider cloudprovider.Clo
 }
 
 // newRepairPolicyMatcher validates and compiles a complete provider repair policy set.
-func newRepairPolicyMatcher(policies []cloudprovider.RepairPolicy, supportedActions sets.Set[cloudprovider.RepairAction]) (*RepairPolicyMatcher, error) {
+func newRepairPolicyMatcher(policies []cloudprovider.RepairPolicy, supportedActions sets.Set[cloudprovider.DisruptionAction]) (*RepairPolicyMatcher, error) {
 	groups := map[policyKey][]compiledPolicy{}
 	var fallbackPolicy compiledPolicy
 	hasFallbackPolicy := false
@@ -160,7 +162,7 @@ func newRepairPolicyMatcher(policies []cloudprovider.RepairPolicy, supportedActi
 	}, nil
 }
 
-func compileRepairPolicy(index int, policy cloudprovider.RepairPolicy, supportedActions sets.Set[cloudprovider.RepairAction]) (compiledPolicy, error) {
+func compileRepairPolicy(index int, policy cloudprovider.RepairPolicy, supportedActions sets.Set[cloudprovider.DisruptionAction]) (compiledPolicy, error) {
 	compiled := compiledPolicy{RepairPolicy: policy}
 	key := policyKey{conditionType: policy.ConditionType, conditionStatus: policy.ConditionStatus}
 	errs := validateRepairPolicy(index, policy, supportedActions)
@@ -173,7 +175,7 @@ func compileRepairPolicy(index int, policy cloudprovider.RepairPolicy, supported
 	return compiled, errs
 }
 
-func validateRepairPolicy(index int, policy cloudprovider.RepairPolicy, supportedActions sets.Set[cloudprovider.RepairAction]) error {
+func validateRepairPolicy(index int, policy cloudprovider.RepairPolicy, supportedActions sets.Set[cloudprovider.DisruptionAction]) error {
 	key := policyKey{conditionType: policy.ConditionType, conditionStatus: policy.ConditionStatus}
 	var errs error
 	appendError := func(err error) {
@@ -202,7 +204,10 @@ func validateRepairPolicy(index int, policy cloudprovider.RepairPolicy, supporte
 			maxRepairPolicyPriority,
 		))
 	}
-	if !supportedActions.Has(policy.Action) {
+	switch {
+	case policy.Action == cloudprovider.NoOp:
+		appendError(fmt.Errorf("%s has action %q, which is only valid in a DriftStatus", policyValue, policy.Action))
+	case !supportedActions.Has(policy.Action):
 		appendError(fmt.Errorf("%s has unsupported action %q", policyValue, policy.Action))
 	}
 	return errs
@@ -374,6 +379,9 @@ func (r *RepairResult) mergePolicy(policy compiledPolicy, rank int, eligibleAt, 
 	}
 	// Read this before anything below changes the result: no Action yet means no eligible policy has been merged.
 	isFirstEligiblePolicy := r.Action == ""
+	if isFirstEligiblePolicy || eligibleAt.Before(r.FirstEligibleAt) {
+		r.FirstEligibleAt = eligibleAt
+	}
 	r.mergeScore(rank, eligibleAt, now, isFirstEligiblePolicy)
 	if policy.TerminationGracePeriod != nil && r.shorterTerminationGracePeriod(*policy.TerminationGracePeriod, condition.Type, eligibleAt) {
 		r.TerminationGracePeriod = policy.TerminationGracePeriod

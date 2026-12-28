@@ -21,12 +21,15 @@ import (
 	"fmt"
 	"unique"
 
+	"github.com/awslabs/operatorpkg/serrors"
 	"github.com/samber/lo"
 	corev1 "k8s.io/api/core/v1"
 	resourcev1 "k8s.io/api/resource/v1"
 	"k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/sets"
+	"k8s.io/klog/v2"
 
 	v1 "sigs.k8s.io/karpenter/pkg/apis/v1"
 	"sigs.k8s.io/karpenter/pkg/cloudprovider"
@@ -37,9 +40,12 @@ import (
 
 // draNodeClaim adapts a scheduling *NodeClaim (in-flight or new) to the allocator's NodeClaim interface. An in-flight
 // NodeClaim is a superposition of candidate instance types; ResourceSlices() therefore surfaces the template devices
-// for every candidate instance type.
+// for every candidate instance type. An adapter is constructed for each Allocate call.
 type draNodeClaim struct {
 	nc *NodeClaim
+	// requirements are the NodeClaim's requirements merged with those of the pod being added (and its volumes), so the
+	// allocator only considers devices the pod can be placed with.
+	requirements scheduling.Requirements
 }
 
 func (d *draNodeClaim) ID() dynamicresources.NodeClaimID {
@@ -57,7 +63,13 @@ func (d *draNodeClaim) NodePoolID() dynamicresources.NodePoolID {
 }
 
 func (d *draNodeClaim) Requirements() scheduling.Requirements {
-	return d.nc.Requirements
+	return d.requirements
+}
+
+// Superposed is true: a NodeClaim being planned is still a superposition of the instance types it could launch as, and
+// of the label values the cloud provider will resolve at launch.
+func (d *draNodeClaim) Superposed() bool {
+	return true
 }
 
 func (d *draNodeClaim) InstanceTypes() []dynamicresources.InstanceTypeID {
@@ -66,10 +78,20 @@ func (d *draNodeClaim) InstanceTypes() []dynamicresources.InstanceTypeID {
 	})
 }
 
+// ResourceSlices returns, for each candidate instance type, the templates of every DynamicResources set that can be a
+// source of devices for this NodeClaim: the set has an available offering, and its requirements are compatible with
+// the merged requirements (see Requirements). The two conditions are checked separately, so a set may be included even
+// though no single available offering satisfies both. An allocation from such a set narrows the NodeClaim to
+// requirements that no available offering satisfies, and the instance type is rejected by the offering checks that
+// follow rather than by the allocator, which therefore can't backtrack to another device. The allocator calls
+// ResourceSlices at most once per Allocate (see dynamicresources.NodeClaim), so the result isn't cached.
 func (d *draNodeClaim) ResourceSlices() map[dynamicresources.InstanceTypeID][]dynamicresources.ResourceSlice {
-	slices := map[dynamicresources.InstanceTypeID][]dynamicresources.ResourceSlice{}
+	slices := make(map[dynamicresources.InstanceTypeID][]dynamicresources.ResourceSlice, len(d.nc.InstanceTypeOptions))
 	for _, it := range d.nc.InstanceTypeOptions {
-		slices[unique.Make(it.Name)] = templateSlicesForInstanceType(it)
+		sets := lo.Filter(it.AvailableDynamicResources(), func(dr *cloudprovider.DynamicResources, _ int) bool {
+			return d.requirements.IsCompatible(dr.Requirements, scheduling.AllowUndefinedWellKnownLabels)
+		})
+		slices[unique.Make(it.Name)] = templateSlices(sets)
 	}
 	return slices
 }
@@ -77,7 +99,9 @@ func (d *draNodeClaim) ResourceSlices() map[dynamicresources.InstanceTypeID][]dy
 // draExistingNode adapts a scheduling *ExistingNode to the allocator's NodeClaim interface. An existing node has a
 // single known instance type. Once initialized, its devices are published as in-cluster ResourceSlices, so
 // ResourceSlices() is empty. While uninitialized (pre-initialized), template devices are the source of truth, so
-// ResourceSlices() returns the full template set for the node's instance type.
+// ResourceSlices() returns every DynamicResources set for the node's instance type. Sets aren't filtered by
+// availability, since an offering becoming unavailable after launch doesn't change what the node publishes; the node's
+// labels select the launched configuration's sets, since an existing node isn't superposed (see Superposed).
 type draExistingNode struct {
 	en *ExistingNode
 	// instanceType is the resolved cloud provider instance type for the node, or nil if it could not be resolved
@@ -105,24 +129,36 @@ func (d *draExistingNode) Requirements() scheduling.Requirements {
 	return d.en.requirements
 }
 
+// Superposed is false: the node has launched, so its labels describe what was launched, and a label the node doesn't
+// define is absent from it.
+func (d *draExistingNode) Superposed() bool {
+	return false
+}
+
 func (d *draExistingNode) InstanceTypes() []dynamicresources.InstanceTypeID {
 	return []dynamicresources.InstanceTypeID{unique.Make(d.en.Labels()[corev1.LabelInstanceTypeStable])}
 }
 
 func (d *draExistingNode) ResourceSlices() map[dynamicresources.InstanceTypeID][]dynamicresources.ResourceSlice {
 	// Initialized nodes have their devices published in-cluster; uninitialized nodes are represented by templates.
-	if d.en.Initialized() || d.instanceType == nil {
+	if (d.en.Initialized() && !d.en.RebootReturning()) || d.instanceType == nil {
 		return map[dynamicresources.InstanceTypeID][]dynamicresources.ResourceSlice{}
 	}
 	return map[dynamicresources.InstanceTypeID][]dynamicresources.ResourceSlice{
-		unique.Make(d.instanceType.Name): templateSlicesForInstanceType(d.instanceType),
+		unique.Make(d.instanceType.Name): templateSlices(d.instanceType.AllDynamicResources()),
 	}
 }
 
-func templateSlicesForInstanceType(it *cloudprovider.InstanceType) []dynamicresources.ResourceSlice {
-	return lo.Map(it.DynamicResources.ResourceSliceTemplates, func(t *cloudprovider.ResourceSliceTemplate, _ int) dynamicresources.ResourceSlice {
-		return dynamicresources.NewTemplateSlice(t)
-	})
+// templateSlices wraps the templates of the given DynamicResources sets, in order, tagging each with its set's
+// requirements.
+func templateSlices(sets []*cloudprovider.DynamicResources) []dynamicresources.ResourceSlice {
+	var slices []dynamicresources.ResourceSlice
+	for _, dr := range sets {
+		for _, t := range dr.ResourceSliceTemplates {
+			slices = append(slices, dynamicresources.NewScopedTemplateSlice(t, dr.Requirements))
+		}
+	}
+	return slices
 }
 
 // instanceTypeForNode resolves the cloud provider instance type backing a node from the scheduler's per-NodePool
@@ -169,6 +205,14 @@ func (s *Scheduler) resolvePodClaims(ctx context.Context, pod *corev1.Pod) ([]*r
 	claims := make([]*resourcev1.ResourceClaim, 0, len(pod.Spec.ResourceClaims))
 	for i := range pod.Spec.ResourceClaims {
 		pc := &pod.Spec.ResourceClaims[i]
+		if isVirtualBufferPod(pod) && pc.ResourceClaimTemplateName != nil {
+			claim, err := s.virtualPodClaim(ctx, pod, pc)
+			if err != nil {
+				return nil, err
+			}
+			claims = append(claims, claim)
+			continue
+		}
 		claimName, ok := resourceClaimName(pod, pc)
 		if !ok {
 			// The claim was not generated (e.g. a template whose status name is nil); nothing to allocate for it.
@@ -189,6 +233,30 @@ func (s *Scheduler) resolvePodClaims(ctx context.Context, pod *corev1.Pod) ([]*r
 		claims = append(claims, claim)
 	}
 	return claims, nil
+}
+
+// virtualPodClaim builds the ResourceClaim that the ResourceClaim controller would generate from a template. Virtual
+// pods never reach the API server, so the controller never creates their claims. The name comes from the pod's UID
+// because the allocator keys claims by name, and replicas sharing a name would share one allocation.
+func (s *Scheduler) virtualPodClaim(ctx context.Context, pod *corev1.Pod, pc *corev1.PodResourceClaim) (*resourcev1.ResourceClaim, error) {
+	key := types.NamespacedName{Namespace: pod.Namespace, Name: *pc.ResourceClaimTemplateName}
+	template, ok := s.cachedResourceClaimTemplates[key]
+	if !ok {
+		template = &resourcev1.ResourceClaimTemplate{}
+		if err := s.kubeClient.Get(ctx, key, template); err != nil {
+			return nil, serrors.Wrap(fmt.Errorf("getting resourceclaimtemplate, %w", err), "ResourceClaimTemplate", klog.KRef(key.Namespace, key.Name))
+		}
+		s.cachedResourceClaimTemplates[key] = template
+	}
+	return &resourcev1.ResourceClaim{
+		ObjectMeta: metav1.ObjectMeta{
+			Namespace:   pod.Namespace,
+			Name:        fmt.Sprintf("%s-%s", pod.UID, pc.Name),
+			Labels:      template.Spec.Labels,
+			Annotations: template.Spec.Annotations,
+		},
+		Spec: template.Spec.Spec,
+	}, nil
 }
 
 // resourceClaimName resolves the name of the ResourceClaim backing a pod's claim reference. A direct

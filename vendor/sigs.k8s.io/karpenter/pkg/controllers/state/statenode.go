@@ -188,6 +188,8 @@ type StateNode struct {
 	podRequests        map[types.NamespacedName]corev1.ResourceList
 	podLimits          map[types.NamespacedName]corev1.ResourceList
 	podDisruptionCosts map[types.NamespacedName]float64
+	// terminatingPods are the UIDs of the pods with a deletion timestamp that a rebooting node won't have when it returns.
+	terminatingPods map[types.NamespacedName]types.UID
 
 	hostPortUsage *scheduling.HostPortUsage
 	volumeUsage   *scheduling.VolumeUsage
@@ -199,6 +201,8 @@ type StateNode struct {
 
 	// repairPolicyMatches are the repair policies matching the Node's conditions, recomputed when they change.
 	repairPolicyMatches []health.RepairPolicyMatch
+	// repairBlockedReason is set only by repair's pass, so every rebuild of the node copies it.
+	repairBlockedReason string
 }
 
 func NewNode() *StateNode {
@@ -208,6 +212,7 @@ func NewNode() *StateNode {
 		podRequests:        map[types.NamespacedName]corev1.ResourceList{},
 		podLimits:          map[types.NamespacedName]corev1.ResourceList{},
 		podDisruptionCosts: map[types.NamespacedName]float64{},
+		terminatingPods:    map[types.NamespacedName]types.UID{},
 		hostPortUsage:      scheduling.NewHostPortUsage(),
 		volumeUsage:        scheduling.NewVolumeUsage(),
 	}
@@ -222,11 +227,13 @@ func (in *StateNode) ShallowCopy() *StateNode {
 		podRequests:         in.podRequests,
 		podLimits:           in.podLimits,
 		podDisruptionCosts:  in.podDisruptionCosts,
+		terminatingPods:     in.terminatingPods,
 		hostPortUsage:       in.hostPortUsage,
 		volumeUsage:         in.volumeUsage,
 		markedForDeletion:   in.markedForDeletion,
 		nominatedUntil:      in.nominatedUntil,
 		repairPolicyMatches: in.repairPolicyMatches,
+		repairBlockedReason: in.repairBlockedReason,
 	}
 }
 
@@ -245,6 +252,11 @@ func (in *StateNode) GetRepairResult(now time.Time) health.RepairResult {
 		}
 	}
 	return health.Resolve(in.repairPolicyMatches, now, rebootFinishedAt)
+}
+
+// RepairBlockedReason returns why node repair's latest pass held the node back, or empty if it didn't.
+func (in *StateNode) RepairBlockedReason() string {
+	return in.repairBlockedReason
 }
 
 func (in *StateNode) Name() string {
@@ -281,8 +293,6 @@ func (in *StateNode) Pods(ctx context.Context, kubeClient client.Client) ([]*cor
 // ValidateNodeDisruptable returns an error if the StateNode cannot be disrupted
 // This checks all associated StateNode internals, node labels, and do-not-disrupt annotations on the node.
 // ValidateNodeDisruptable takes in a recorder to emit events on the nodeclaims when the state node is not a candidate
-//
-//nolint:gocyclo
 func (in *StateNode) ValidateNodeDisruptable(clk clock.Clock) error {
 	if in.NodeClaim == nil {
 		return fmt.Errorf("node isn't managed by karpenter")
@@ -323,8 +333,6 @@ func (in *StateNode) ValidateNodeDisruptable(clk clock.Clock) error {
 // ValidatePodDisruptable returns an error if the StateNode contains a pod that cannot be disrupted
 // This checks associated PDBs and do-not-disrupt annotations for each pod on the node.
 // ValidatePodDisruptable takes in a recorder to emit events on the nodeclaims when the state node is not a candidate
-//
-//nolint:gocyclo
 func (in *StateNode) ValidatePodsDisruptable(ctx context.Context, kubeClient client.Client, pdbs pdb.Limits, clk clock.Clock, recorder events.Recorder) ([]*corev1.Pod, error) {
 	pods, err := in.Pods(ctx, kubeClient)
 	if err != nil {
@@ -399,8 +407,32 @@ func (in *StateNode) RebootInProgress() bool {
 	if in.NodeClaim == nil {
 		return false
 	}
-	cond := in.NodeClaim.StatusConditions().Get(v1.ConditionTypeRebooting)
+	cond := in.rebootingCondition()
 	return cond != nil && cond.IsTrue()
+}
+
+// RebootReinitializing returns true if the node's reboot succeeded and the node hasn't re-initialized since. Reboot
+// resets initialization at issuance and initialization only re-runs after the reboot succeeds, so in between the node
+// is neither rebooting nor serving; disruption budgets keep counting it as disrupting, as they did while
+// RebootInProgress. This is unbounded: a node whose initialization never completes after a reboot holds its NodePool's
+// budget until it initializes or is removed.
+func (in *StateNode) RebootReinitializing() bool {
+	if in.NodeClaim == nil || in.Initialized() {
+		return false
+	}
+	cond := in.rebootingCondition()
+	return cond != nil && cond.IsFalse() && cond.Reason == v1.RebootReasonSucceeded
+}
+
+// rebootingCondition reads the NodeClaim's Rebooting condition without StatusConditions(), which allocates on every
+// call; this runs in scheduling hot paths like node sorting.
+func (in *StateNode) rebootingCondition() *status.Condition {
+	for i := range in.NodeClaim.Status.Conditions {
+		if in.NodeClaim.Status.Conditions[i].Type == v1.ConditionTypeRebooting {
+			return &in.NodeClaim.Status.Conditions[i]
+		}
+	}
+	return nil
 }
 
 func (in *StateNode) Taints() []corev1.Taint {
@@ -490,9 +522,35 @@ func (in *StateNode) Allocatable() corev1.ResourceList {
 	return in.Node.Status.Allocatable
 }
 
-// Available is allocatable minus anything allocated to pods.
+// RebootReturning returns true from when a reboot is committed until the node re-initializes after it succeeds. Over
+// that span the node's capacity is coming back, so it's modeled as it will be once it has.
+func (in *StateNode) RebootReturning() bool {
+	return in.RebootInProgress() || in.RebootReinitializing()
+}
+
+// Available is allocatable minus anything allocated to pods. A returning node is modeled as it will be once it has,
+// without the terminating pods it's coming back without, so provisioning doesn't launch capacity for the pods that go
+// back to it. Disruption deliberately doesn't plan onto a returning node (see disruption.SimulateScheduling): its
+// capacity doesn't exist yet.
 func (in *StateNode) Available() corev1.ResourceList {
-	return resources.Subtract(in.Allocatable(), in.PodRequests())
+	if !in.RebootReturning() {
+		return resources.Subtract(in.Allocatable(), in.PodRequests())
+	}
+	var requests corev1.ResourceList
+	for podKey, podRequests := range in.podRequests {
+		if _, ok := in.terminatingPods[podKey]; !ok {
+			requests = resources.MergeInto(requests, podRequests)
+		}
+	}
+	return resources.Subtract(in.Allocatable(), requests)
+}
+
+// RebootDepartingPods returns the terminating pods a rebooting node won't have when it returns, keyed to their UIDs.
+func (in *StateNode) RebootDepartingPods() map[types.NamespacedName]types.UID {
+	if !in.RebootReturning() {
+		return nil
+	}
+	return in.terminatingPods
 }
 
 func (in *StateNode) DaemonSetRequests() corev1.ResourceList {
@@ -584,6 +642,14 @@ func (in *StateNode) updateForPod(ctx context.Context, kubeClient client.Client,
 			delete(in.podDisruptionCosts, podKey)
 		}
 	}
+	if podutils.IsTerminating(pod) && !podutils.IsOwnedByDaemonSet(pod) && !podutils.IsOwnedByNode(pod) {
+		if in.terminatingPods == nil {
+			in.terminatingPods = map[types.NamespacedName]types.UID{}
+		}
+		in.terminatingPods[podKey] = pod.UID
+	} else {
+		delete(in.terminatingPods, podKey)
+	}
 	in.hostPortUsage.Add(pod, hostPorts)
 	in.volumeUsage.Add(pod, volumes)
 	return nil
@@ -597,6 +663,7 @@ func (in *StateNode) cleanupForPod(podKey types.NamespacedName) {
 	delete(in.daemonSetRequests, podKey)
 	delete(in.daemonSetLimits, podKey)
 	delete(in.podDisruptionCosts, podKey)
+	delete(in.terminatingPods, podKey)
 }
 
 func nominationWindow(ctx context.Context) time.Duration {
@@ -607,7 +674,6 @@ func nominationWindow(ctx context.Context) time.Duration {
 // RequireNoScheduleTaint will add/remove the karpenter.sh/disruption:NoSchedule taint from the candidates.
 // This is used to enforce no taints at the beginning of disruption, and
 // to add/remove taints while executing a disruption action.
-// nolint:gocyclo
 func RequireNoScheduleTaint(ctx context.Context, kubeClient client.Client, addTaint bool, nodes ...*StateNode) error {
 	errs := make([]error, len(nodes))
 	workqueue.ParallelizeUntil(ctx, len(nodes), len(nodes), func(i int) {
@@ -660,7 +726,9 @@ func RequireNoScheduleTaint(ctx context.Context, kubeClient client.Client, addTa
 	return multierr.Combine(errs...)
 }
 
-// ClearNodeClaimsCondition will remove the conditionType from the NodeClaim status of the provided statenodes
+// ClearNodeClaimsCondition will remove the conditionType from the NodeClaim status of the provided statenodes. It skips
+// uninitialized nodes, so a rebooted node keeps its DisruptionReason until it re-initializes, and it never removes
+// DisruptionReason from a NodeClaim that is rebooting.
 func ClearNodeClaimsCondition(ctx context.Context, kubeClient client.Client, clk clock.Clock, conditionType string, nodes ...*StateNode) error {
 	errs := make([]error, len(nodes))
 	workqueue.ParallelizeUntil(ctx, len(nodes), len(nodes), func(i int) {
@@ -671,6 +739,13 @@ func ClearNodeClaimsCondition(ctx context.Context, kubeClient client.Client, clk
 		if err := retry.OnError(retry.DefaultBackoff, func(err error) bool { return client.IgnoreNotFound(err) != nil }, func() error {
 			if e := kubeClient.Get(ctx, client.ObjectKeyFromObject(nodes[i].NodeClaim), nodeClaim); e != nil {
 				return e
+			}
+			// A reboot keeps its DisruptionReason until it ends. The reboot controller reads it after the drain to pass
+			// the committing reason to CloudProvider.Reboot, and eviction attribution, reboot metrics and the repair
+			// circuit breaker read it while the node reboots. The state node can lag a just committed reboot, so check
+			// the fresh copy.
+			if conditionType == v1.ConditionTypeDisruptionReason && nodeClaim.StatusConditions().Get(v1.ConditionTypeRebooting).IsTrue() {
+				return nil
 			}
 			stored := nodeClaim.DeepCopy()
 			_ = nodeClaim.StatusConditions(status.WithClock(clk)).Clear(conditionType)

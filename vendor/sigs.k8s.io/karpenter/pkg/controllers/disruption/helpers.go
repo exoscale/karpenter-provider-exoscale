@@ -59,16 +59,17 @@ type SimulationOptions struct {
 }
 
 // SimulateScheduling determines whether candidate workloads can be rescheduled after disruption.
-//
-//nolint:gocyclo
 func SimulateScheduling(ctx context.Context, kubeClient client.Client, cluster *state.Cluster, provisioner *provisioning.Provisioner, clk clock.Clock, recorder events.Recorder,
 	schedulerOpts []scheduling.Options, simulationOpts SimulationOptions, candidates ...*Candidate,
 ) (scheduling.Results, error) {
-	candidateNames := sets.NewString(lo.Map(candidates, func(t *Candidate, i int) string { return t.Name() })...)
+	candidateNames := sets.New[string](lo.Map(candidates, func(t *Candidate, i int) string { return t.Name() })...)
 	nodes := cluster.DeepCopyNodes()
 	deletingNodes := nodes.Deleting()
+	// A returning node isn't a destination: its capacity only exists once it returns, and planning onto it would hide
+	// the alternatives (e.g. a replacement) behind a plan that can't proceed. Provisioning deliberately differs: it counts
+	// that capacity as real so it doesn't launch nodes for the pods that will go back to it (see returningPendingPods).
 	stateNodes := lo.Filter(nodes.Active(), func(n *state.StateNode, _ int) bool {
-		return !candidateNames.Has(n.Name())
+		return !candidateNames.Has(n.Name()) && !n.RebootReturning()
 	})
 
 	// We do one final check to ensure that the node that we are attempting to consolidate isn't
@@ -84,6 +85,11 @@ func SimulateScheduling(ctx context.Context, kubeClient client.Client, cluster *
 	if err != nil {
 		return scheduling.Results{}, fmt.Errorf("determining pending pods, %w", err)
 	}
+	returning, err := returningPendingPods(ctx, cluster, provisioner, candidateNames, pods)
+	if err != nil {
+		return scheduling.Results{}, err
+	}
+	pods = lo.Reject(pods, func(p *corev1.Pod, _ int) bool { return returning.Has(p.UID) })
 
 	// candidatePods are the pods on consolidation candidate nodes that we will reschedule. Their UIDs feed
 	// deletingPodUIDs below so the DRA allocator frees the devices they hold and re-allocates their claims onto the
@@ -167,6 +173,48 @@ func SimulateScheduling(ctx context.Context, kubeClient client.Client, cluster *
 	return results, nil
 }
 
+// returningPendingPods returns the pending pods provisioning places on returning nodes. Disruption doesn't plan onto
+// returning nodes, so without this those pods, which are waiting for the node to come back, would need new capacity in
+// every simulation while a node reboots.
+func returningPendingPods(ctx context.Context, cluster *state.Cluster, provisioner *provisioning.Provisioner, candidateNames sets.Set[string], pods []*corev1.Pod) (sets.Set[types.UID], error) {
+	// Only pay for this while a node is returning. The scheduler writes its placements into the state nodes it's given,
+	// so this needs its own copy, apart from the simulation's.
+	if len(pods) == 0 || !returningNode(cluster) {
+		return nil, nil
+	}
+	nodes := cluster.DeepCopyNodes()
+	ctx = log.IntoContext(ctx, operatorlogging.NopLogger)
+	stateNodes := lo.Filter(nodes.Active(), func(n *state.StateNode, _ int) bool { return !candidateNames.Has(n.Name()) })
+	opts := []scheduling.Options{scheduling.MinValuesPolicy(options.FromContext(ctx).MinValuesPolicy)}
+	if options.FromContext(ctx).PreferencePolicy == options.PreferencePolicyIgnore {
+		opts = append(opts, scheduling.IgnorePreferences)
+	}
+	scheduler, err := provisioner.NewScheduler(ctx, pods, stateNodes, nil, opts...)
+	if err != nil {
+		return nil, fmt.Errorf("creating scheduler, %w", err)
+	}
+	results, err := scheduler.Solve(ctx, pods)
+	if err != nil {
+		return nil, fmt.Errorf("scheduling pending pods, %w", err)
+	}
+	returning := sets.New[types.UID]()
+	for _, n := range results.ExistingNodes {
+		if n.RebootReturning() {
+			returning.Insert(lo.Map(n.Pods, func(p *corev1.Pod, _ int) types.UID { return p.UID })...)
+		}
+	}
+	return returning, nil
+}
+
+func returningNode(cluster *state.Cluster) bool {
+	for n := range cluster.Nodes() {
+		if n.RebootReturning() {
+			return true
+		}
+	}
+	return false
+}
+
 // SimulateSchedulingWithReservedFallback runs the candidate-gone scheduling simulation for a single voluntary-disruption
 // candidate and reports whether the candidate must be terminated before a replacement can be provisioned
 // (Terminate-First Disruption, RFC kubernetes-sigs/karpenter#3203). When terminateFirst is true the caller should issue
@@ -182,7 +230,8 @@ func SimulateScheduling(ctx context.Context, kubeClient client.Client, cluster *
 //     replaces-first with these Results (as it always has).
 //
 //  2. Only if pass 1 leaves pods pending AND terminateFirstEnabled is set by the caller AND the candidate itself holds a
-//     reservation: re-simulate in strict mode with the candidate's reservation slot credited back (modeling the slot it
+//     reservation: if the NodePool's non-reserved fallback is only transiently unavailable (e.g. ICE), wait for it.
+//     Otherwise, re-simulate in strict mode with the candidate's reservation slot credited back (modeling the slot it
 //     will free on termination). If every pod then places, terminateFirst is true — deleting the candidate is exactly
 //     what unblocks the reschedule. Strict mode makes surplus pods that wouldn't fit the freed slot fail rather than
 //     fall back, and a reservation that is unavailable for another reason stays unschedulable, so we don't terminate
@@ -211,6 +260,9 @@ func SimulateSchedulingWithReservedFallback(
 	// replacement can't be staged until the old node frees it — on-demand/spot can just add a node (replace-first).
 	reservationID := candidate.Labels()[cloudprovider.ReservationIDLabel]
 	if !terminateFirstEnabled || candidate.capacityType != v1.CapacityTypeReserved || reservationID == "" {
+		return results, false, nil
+	}
+	if awaitsTransientCapacity(ctx, provisioner.CloudProvider(), candidate) {
 		return results, false, nil
 	}
 
@@ -253,8 +305,8 @@ func (u *UninitializedNodeError) Error() string {
 
 // instanceTypesAreSubset returns true if the lhs slice of instance types are a subset of the rhs.
 func instanceTypesAreSubset(lhs []*cloudprovider.InstanceType, rhs []*cloudprovider.InstanceType) bool {
-	rhsNames := sets.NewString(lo.Map(rhs, func(t *cloudprovider.InstanceType, i int) string { return t.Name })...)
-	lhsNames := sets.NewString(lo.Map(lhs, func(t *cloudprovider.InstanceType, i int) string { return t.Name })...)
+	rhsNames := sets.New[string](lo.Map(rhs, func(t *cloudprovider.InstanceType, i int) string { return t.Name })...)
+	lhsNames := sets.New[string](lo.Map(lhs, func(t *cloudprovider.InstanceType, i int) string { return t.Name })...)
 	return len(rhsNames.Intersection(lhsNames)) == len(lhsNames)
 }
 
@@ -377,9 +429,11 @@ func NodePoolStatsFromNodes(nodes []*state.StateNode, reason v1.DisruptionReason
 		// This prevents odd roundup cases with percentages where replacement nodes that
 		// aren't initialized could be counted towards the total, resulting in more disruptions
 		// to active nodes than desired, where Karpenter should wait for these nodes to be
-		// healthy before continuing. Reboot resets Initialized after issuance,
-		// but the node still counts against the budget until reboot completes.
-		if !node.Managed() || (!node.Initialized() && !node.RebootInProgress()) {
+		// healthy before continuing. Reboot resets Initialized at issuance, but the node
+		// still counts against the budget until it re-initializes after the reboot
+		// succeeds, so a stuck re-initialization keeps holding the budget.
+		rebootDisrupting := node.RebootInProgress() || node.RebootReinitializing()
+		if !node.Managed() || (!node.Initialized() && !rebootDisrupting) {
 			continue
 		}
 
@@ -395,7 +449,7 @@ func NodePoolStatsFromNodes(nodes []*state.StateNode, reason v1.DisruptionReason
 
 		// A node is subtracted from the allowed disruptions when it is:
 		//   1. Marked for deletion (a disruption is already in flight),
-		//   2. Rebooting (an in-place disruption is already in flight), for every reason, or
+		//   2. Rebooting or re-initializing after a reboot (an in-place disruption is still in flight), for every reason, or
 		//   3. NotReady — EXCEPT for the Unhealthy (repair) budget.
 		// Repair must not count merely-unhealthy nodes: NotReady is precisely repair's trigger, so counting those
 		// nodes against the repair budget would let a wave of unhealthy nodes starve the very budget that repairs them
@@ -403,9 +457,9 @@ func NodePoolStatsFromNodes(nodes []*state.StateNode, reason v1.DisruptionReason
 		// candidate is MarkedForDeletion. Other reasons keep the reason-agnostic "unhealthy nodes consume budget"
 		// semantics introduced for consolidation/drift (kubernetes-sigs/karpenter#981).
 		notReady := nodeutils.GetCondition(node.Node, corev1.NodeReady).Status != corev1.ConditionTrue
-		// Count active reboots against every disruption budget otherwise
+		// Count reboots against every disruption budget until the node re-initializes, otherwise
 		// other methods could disrupt concurrently and exceed the NodePool budget.
-		if node.MarkedForDeletion() || node.RebootInProgress() || (notReady && reason != v1.DisruptionReasonUnhealthy) {
+		if node.MarkedForDeletion() || rebootDisrupting || (notReady && reason != v1.DisruptionReasonUnhealthy) {
 			disrupting[nodePool]++
 		}
 	}
@@ -439,18 +493,35 @@ func BuildDisruptionBudgetMapping(ctx context.Context, cluster *state.Cluster, c
 
 // mapCandidates maps the list of proposed candidates with the current state
 func mapCandidates(proposed, current []*Candidate) []*Candidate {
-	proposedNames := sets.NewString(lo.Map(proposed, func(c *Candidate, i int) string { return c.Name() })...)
+	proposedNames := sets.New[string](lo.Map(proposed, func(c *Candidate, i int) string { return c.Name() })...)
 	return lo.Filter(current, func(c *Candidate, _ int) bool {
 		return proposedNames.Has(c.Name())
 	})
 }
 
+// templateCompatible reports whether the NodePool template could launch into the offering. An offering outside its
+// instance type's zones can never launch.
+func templateCompatible(nct *scheduling.NodeClaimTemplate, it *cloudprovider.InstanceType, o *cloudprovider.Offering) bool {
+	return templateCompatibleInstanceType(nct, it) && templateCompatibleOffering(nct, it, o)
+}
+
+// templateCompatibleInstanceType is templateCompatible's instance-type half.
+func templateCompatibleInstanceType(nct *scheduling.NodeClaimTemplate, it *cloudprovider.InstanceType) bool {
+	return nct.Requirements.IsCompatible(it.Requirements, pkgscheduling.AllowUndefinedWellKnownLabels)
+}
+
+// templateCompatibleOffering is templateCompatible's offering half.
+func templateCompatibleOffering(nct *scheduling.NodeClaimTemplate, it *cloudprovider.InstanceType, o *cloudprovider.Offering) bool {
+	return it.Requirements.Get(corev1.LabelTopologyZone).Has(o.Zone()) &&
+		nct.Requirements.IsCompatible(o.Requirements, pkgscheduling.AllowUndefinedWellKnownLabels)
+}
+
 // staticReservations reports whether a static NodePool's replacement can only land in full capacity reservations, so
 // pre-spinning it would fail to launch until a reserved node frees its slot, and which compatible reservations are still
-// offered (Available, even if full). A compatible non-reserved offering, even an unavailable one, means the replacement
-// doesn't depend on a reservation slot, so the NodePool waits for that capacity rather than terminating first. A static
+// offered (Available, even if full). A compatible non-reserved offering, even a transiently unavailable one, means the
+// replacement doesn't depend on a reservation slot, so the NodePool waits for that capacity rather than terminating
+// first. A non-reserved offering that isn't Compatible can never launch, so it doesn't count. A static
 // replacement is the bare NodePool template, so this is an offering lookup rather than a scheduling simulation.
-// GetInstanceTypes is NodeClass-scoped, so offerings are filtered by the template's requirements.
 func staticReservations(ctx context.Context, cloudProvider cloudprovider.CloudProvider, np *v1.NodePool, nct *scheduling.NodeClaimTemplate) (bool, sets.Set[string], error) {
 	its, err := cloudProvider.GetInstanceTypes(ctx, np)
 	if err != nil {
@@ -458,11 +529,16 @@ func staticReservations(ctx context.Context, cloudProvider cloudprovider.CloudPr
 	}
 	offered := sets.New[string]()
 	for _, it := range its {
-		if !nct.Requirements.IsCompatible(it.Requirements, pkgscheduling.AllowUndefinedWellKnownLabels) {
+		// Check the instance type once: nearly every offering passes the field check below.
+		if !templateCompatibleInstanceType(nct, it) {
 			continue
 		}
-		for _, o := range it.Offerings.Compatible(nct.Requirements) {
-			if o.CapacityType() != v1.CapacityTypeReserved || o.Launchable() {
+		for _, o := range it.Offerings {
+			reserved := o.CapacityType() == v1.CapacityTypeReserved
+			if (!reserved && !o.Compatible) || !templateCompatibleOffering(nct, it, o) {
+				continue
+			}
+			if !reserved || o.Launchable() {
 				return false, nil, nil
 			}
 			if o.Available {
@@ -471,6 +547,35 @@ func staticReservations(ctx context.Context, cloudProvider cloudprovider.CloudPr
 		}
 	}
 	return true, offered, nil
+}
+
+// awaitsTransientCapacity reports whether the candidate's NodePool has a non-reserved offering that's only transiently
+// unavailable (Compatible but not Available) and that every reschedulable pod could use.
+func awaitsTransientCapacity(ctx context.Context, cloudProvider cloudprovider.CloudProvider, c *Candidate) bool {
+	// The simulation drops instance types with no Available offering, so look them up.
+	its, err := cloudProvider.GetInstanceTypes(ctx, c.NodePool)
+	if err != nil {
+		// We can't rule out a fallback that may come back, so wait.
+		log.FromContext(ctx).Error(serrors.Wrap(fmt.Errorf("getting instance types, %w", err), "NodePool", klog.KObj(c.NodePool)), "waiting instead of terminating first")
+		return true
+	}
+	nct := scheduling.NewNodeClaimTemplate(c.NodePool)
+	podReqs := lo.Map(c.reschedulablePods, func(p *corev1.Pod, _ int) pkgscheduling.Requirements {
+		return pkgscheduling.NewStrictPodRequirements(p)
+	})
+	for _, it := range its {
+		for _, o := range it.Offerings {
+			if o.Available || !o.Compatible || o.CapacityType() == v1.CapacityTypeReserved || !templateCompatible(nct, it, o) {
+				continue
+			}
+			if lo.EveryBy(podReqs, func(r pkgscheduling.Requirements) bool {
+				return r.IsCompatible(it.Requirements, pkgscheduling.AllowUndefinedWellKnownLabels) && r.IsCompatible(o.Requirements, pkgscheduling.AllowUndefinedWellKnownLabels)
+			}) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // holdsOfferedReservation reports whether the candidate holds a slot in a reservation that's still offered, so
